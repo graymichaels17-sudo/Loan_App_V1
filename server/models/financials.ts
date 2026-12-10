@@ -1,0 +1,490 @@
+import { store, AccountType, todayIso } from '../store.js';
+import * as accounting from './accounting.js';
+
+function periodMovement(accountType: AccountType, dateFrom: string, dateTo: string) {
+  const jeMap = new Map(store.journal_entries.map((j) => [j.id, j]));
+  const totals = new Map<number, { debit: number; credit: number }>();
+
+  for (const jl of store.journal_lines) {
+    const je = jeMap.get(jl.journal_entry_id);
+    if (!je) continue;
+    if (je.entry_date < dateFrom || je.entry_date > dateTo) continue;
+    if (je.source_type === 'period_close') continue;
+    const t = totals.get(jl.account_id) || { debit: 0, credit: 0 };
+    t.debit += jl.debit;
+    t.credit += jl.credit;
+    totals.set(jl.account_id, t);
+  }
+
+  const result: Array<{ code: string; name: string; amount: number }> = [];
+  for (const acc of accounting.listAccounts()) {
+    if (acc.type !== accountType) continue;
+    const t = totals.get(acc.id) || { debit: 0, credit: 0 };
+    const amount = accountType === 'Income' ? t.credit - t.debit : t.debit - t.credit;
+    if (amount !== 0) {
+      result.push({ code: acc.code, name: acc.name, amount });
+    }
+  }
+  return result;
+}
+
+export function incomeStatement(dateFrom?: string, dateTo?: string) {
+  const df = dateFrom || '0000-01-01';
+  const dt = dateTo || todayIso();
+  const incomeLines = periodMovement('Income', df, dt);
+  const expenseLines = periodMovement('Expense', df, dt);
+  const totalIncome = incomeLines.reduce((s, l) => s + l.amount, 0);
+  const totalExpenses = expenseLines.reduce((s, l) => s + l.amount, 0);
+  return {
+    period: { from: df, to: dt },
+    income: incomeLines,
+    expenses: expenseLines,
+    total_income: totalIncome,
+    total_expenses: totalExpenses,
+    net_income: totalIncome - totalExpenses,
+  };
+}
+
+export function closePeriodToProfitAndLoss(dateFrom: string, dateTo: string, userId: number | null = null) {
+  accounting.ensureProfitAndLossAccount();
+  const incomeLines = periodMovement('Income', dateFrom, dateTo);
+  const expenseLines = periodMovement('Expense', dateFrom, dateTo);
+  if (incomeLines.length === 0 && expenseLines.length === 0) {
+    throw new Error('No income or expense activity in this period to close.');
+  }
+
+  const lines: accounting.JournalLineInput[] = [];
+  let totalIncome = 0;
+  let totalExpense = 0;
+
+  for (const l of incomeLines) {
+    const amt = l.amount;
+    lines.push({
+      account: l.code,
+      debit: amt >= 0 ? amt : 0,
+      credit: amt < 0 ? -amt : 0,
+    });
+    totalIncome += amt;
+  }
+  for (const l of expenseLines) {
+    const amt = l.amount;
+    lines.push({
+      account: l.code,
+      debit: amt < 0 ? -amt : 0,
+      credit: amt >= 0 ? amt : 0,
+    });
+    totalExpense += amt;
+  }
+
+  const netIncome = totalIncome - totalExpense;
+  if (netIncome >= 0) {
+    lines.push({ account: accounting.PROFIT_AND_LOSS_CODE, debit: 0, credit: netIncome });
+  } else {
+    lines.push({ account: accounting.PROFIT_AND_LOSS_CODE, debit: -netIncome, credit: 0 });
+  }
+
+  const journalId = accounting.postJournal({
+    entry_date: dateTo,
+    description: `Closing entry - Income & Expenses to Profit and Loss (${dateFrom} to ${dateTo})`,
+    lines,
+    source_type: 'period_close',
+    reference: `CLOSE-${dateTo}`,
+    created_by: userId,
+  });
+
+  return {
+    journal_id: journalId,
+    period: { from: dateFrom, to: dateTo },
+    total_income_closed: totalIncome,
+    total_expense_closed: totalExpense,
+    net_income: netIncome,
+  };
+}
+
+function accountNameByCode(code: string): string {
+  return store.accounts.find((a) => a.code === code)?.name || code;
+}
+
+export function incomeStatementByLocation(dateFrom?: string, dateTo?: string) {
+  const df = dateFrom || '0000-01-01';
+  const dt = dateTo || todayIso();
+
+  const buckets = new Map<string, { income: Record<string, number>; expense: Record<string, number> }>();
+  const attributed = { income: {} as Record<string, number>, expense: {} as Record<string, number> };
+
+  const add = (
+    name: string,
+    section: 'income' | 'expense',
+    code: string,
+    amount: number,
+    track = true
+  ) => {
+    if (!amount) return;
+    let b = buckets.get(name);
+    if (!b) {
+      b = { income: {}, expense: {} };
+      buckets.set(name, b);
+    }
+    b[section][code] = (b[section][code] || 0) + amount;
+    if (track) {
+      attributed[section][code] = (attributed[section][code] || 0) + amount;
+    }
+  };
+
+  const loanMap = new Map(store.loans.map((l) => [l.id, l]));
+  const clientMap = new Map(store.clients.map((c) => [c.id, c]));
+  const bdMap = new Map(store.bad_debts.map((b) => [b.id, b]));
+  const accMap = new Map(store.accounts.map((a) => [a.id, a]));
+
+  const locForLoan = (loanId: number): string => {
+    const loan = loanMap.get(loanId);
+    const client = loan ? clientMap.get(loan.client_id) : undefined;
+    return client?.location || 'Unknown';
+  };
+
+  // Repayments matched to their journal entry
+  for (const je of store.journal_entries) {
+    if (je.entry_date < df || je.entry_date > dt) continue;
+    if (je.source_type === 'repayment' && je.source_id != null) {
+      const r = store.repayments.find((x) => x.id === je.source_id);
+      if (r) {
+        const loc = locForLoan(r.loan_id);
+        add(loc, 'income', '4000', r.interest_paid);
+        add(loc, 'income', '4200', r.penalty_paid);
+        add(loc, 'income', '4100', r.admin_fee_paid);
+        add(loc, 'income', '4500', r.rollover_fee_paid);
+      }
+    } else if (je.source_type === 'fee' && je.source_id != null) {
+      const f = store.fees.find((x) => x.id === je.source_id && x.status === 'Paid');
+      if (f) {
+        const code =
+          f.fee_type === 'Admin'
+            ? '4100'
+            : f.fee_type === 'Application'
+            ? '4400'
+            : f.fee_type === 'Rollover'
+            ? '4500'
+            : '4200';
+        add(locForLoan(f.loan_id), 'income', code, f.amount);
+      }
+    } else if (je.source_type === 'bad_debt_recovery' && je.source_id != null) {
+      const bdr = store.bad_debt_recoveries.find((x) => x.id === je.source_id);
+      const bd = bdr ? bdMap.get(bdr.bad_debt_id) : undefined;
+      if (bdr && bd) add(locForLoan(bd.loan_id), 'income', '4300', bdr.amount);
+    } else if (je.source_type === 'bad_debt' && je.source_id != null) {
+      const bd = store.bad_debts.find((x) => x.id === je.source_id);
+      if (bd) add(locForLoan(bd.loan_id), 'expense', '5000', bd.amount_written_off);
+    } else if (je.source_type === 'manual' || je.source_type === 'manual_journal') {
+      const loc = je.location || 'Unallocated';
+      for (const jl of store.journal_lines) {
+        if (jl.journal_entry_id !== je.id) continue;
+        const acc = accMap.get(jl.account_id);
+        if (!acc) continue;
+        if (acc.type === 'Income') add(loc, 'income', acc.code, jl.credit - jl.debit);
+        else if (acc.type === 'Expense') add(loc, 'expense', acc.code, jl.debit - jl.credit);
+      }
+    }
+  }
+
+  for (const l of periodMovement('Income', df, dt)) {
+    const rem = l.amount - (attributed.income[l.code] || 0);
+    add('Unallocated', 'income', l.code, rem, false);
+  }
+  for (const l of periodMovement('Expense', df, dt)) {
+    const rem = l.amount - (attributed.expense[l.code] || 0);
+    add('Unallocated', 'expense', l.code, rem, false);
+  }
+
+  const finalize = (dict: Record<string, number>) =>
+    Object.entries(dict)
+      .filter(([, amt]) => amt !== 0)
+      .map(([code, amt]) => ({ code, name: accountNameByCode(code), amount: amt }))
+      .sort((a, b) => a.code.localeCompare(b.code));
+
+  const byLocation: Record<
+    string,
+    {
+      location: string;
+      income: Array<{ code: string; name: string; amount: number }>;
+      expenses: Array<{ code: string; name: string; amount: number }>;
+      total_income: number;
+      total_expenses: number;
+      net_income: number;
+    }
+  > = {};
+  const consIncome: Record<string, number> = {};
+  const consExpense: Record<string, number> = {};
+
+  for (const [name, data] of Array.from(buckets.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+    const incomeLines = finalize(data.income);
+    const expenseLines = finalize(data.expense);
+    const ti = incomeLines.reduce((s, l) => s + l.amount, 0);
+    const te = expenseLines.reduce((s, l) => s + l.amount, 0);
+    byLocation[name] = {
+      location: name,
+      income: incomeLines,
+      expenses: expenseLines,
+      total_income: ti,
+      total_expenses: te,
+      net_income: ti - te,
+    };
+    for (const [code, amt] of Object.entries(data.income)) consIncome[code] = (consIncome[code] || 0) + amt;
+    for (const [code, amt] of Object.entries(data.expense)) consExpense[code] = (consExpense[code] || 0) + amt;
+  }
+
+  const consIncLines = finalize(consIncome);
+  const consExpLines = finalize(consExpense);
+  const totalIncome = consIncLines.reduce((s, l) => s + l.amount, 0);
+  const totalExpenses = consExpLines.reduce((s, l) => s + l.amount, 0);
+  const netIncome = totalIncome - totalExpenses;
+
+  const ledger = incomeStatement(df, dt);
+  const incomeDiff = ledger.total_income - totalIncome;
+  const expenseDiff = ledger.total_expenses - totalExpenses;
+
+  return {
+    period: { from: df, to: dt },
+    by_location: byLocation,
+    consolidated: {
+      income: consIncLines,
+      expenses: consExpLines,
+      total_income: totalIncome,
+      total_expenses: totalExpenses,
+      net_income: netIncome,
+    },
+    reconciliation: {
+      ledger_total_income: ledger.total_income,
+      ledger_total_expenses: ledger.total_expenses,
+      ledger_net_income: ledger.net_income,
+      location_total_income: totalIncome,
+      location_total_expenses: totalExpenses,
+      location_net_income: netIncome,
+      income_diff: incomeDiff,
+      expense_diff: expenseDiff,
+      matches: incomeDiff === 0 && expenseDiff === 0,
+    },
+  };
+}
+
+export function incomeStatementLocationTable(dateFrom?: string, dateTo?: string) {
+  const data = incomeStatementByLocation(dateFrom, dateTo);
+  const byLocation = data.by_location;
+  const consolidated = data.consolidated;
+
+  const locationNames = Object.keys(byLocation).filter((n) => n !== 'Unallocated');
+  if (byLocation['Unallocated']) locationNames.push('Unallocated');
+
+  const columns: Array<[string, string]> = [
+    ['metric', 'Account'],
+    ...locationNames.map((n): [string, string] => [n, n]),
+    ['consolidated', 'Consolidated'],
+  ];
+
+  const rowsFor = (section: 'income' | 'expenses', lines: Array<{ code: string; name: string; amount: number }>) =>
+    lines.map((line) => {
+      const row: Record<string, string | number> = { metric: line.name };
+      for (const name of locationNames) {
+        const found = byLocation[name][section].find((x) => x.code === line.code);
+        row[name] = found ? found.amount : 0;
+      }
+      row.consolidated = line.amount;
+      return row;
+    });
+
+  const totalIncomeRow: Record<string, string | number> = { metric: 'TOTAL INCOME', consolidated: consolidated.total_income };
+  const totalExpenseRow: Record<string, string | number> = { metric: 'TOTAL EXPENSES', consolidated: consolidated.total_expenses };
+  const netIncomeRow: Record<string, string | number> = { metric: 'NET INCOME', consolidated: consolidated.net_income };
+  for (const name of locationNames) {
+    totalIncomeRow[name] = byLocation[name].total_income;
+    totalExpenseRow[name] = byLocation[name].total_expenses;
+    netIncomeRow[name] = byLocation[name].net_income;
+  }
+
+  const rows = [
+    { metric: 'INCOME' },
+    ...rowsFor('income', consolidated.income),
+    totalIncomeRow,
+    { metric: '' },
+    { metric: 'EXPENSES' },
+    ...rowsFor('expenses', consolidated.expenses),
+    totalExpenseRow,
+    { metric: '' },
+    netIncomeRow,
+  ];
+
+  return {
+    period: data.period,
+    columns,
+    rows,
+    reconciliation: data.reconciliation,
+  };
+}
+
+function lastCloseDate(): string | null {
+  let maxDate: string | null = null;
+  for (const je of store.journal_entries) {
+    if (je.source_type === 'period_close') {
+      if (!maxDate || je.entry_date > maxDate) maxDate = je.entry_date;
+    }
+  }
+  return maxDate;
+}
+
+function addDaysIso(dateStr: string, days: number): string {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+export function balanceSheet(asOfDate?: string) {
+  const asOf = asOfDate || todayIso();
+  const tb = accounting.trialBalance(asOf);
+
+  const assets = tb.filter((r) => r.type === 'Asset');
+  const liabilities = tb.filter((r) => r.type === 'Liability');
+  const equity = tb.filter((r) => r.type === 'Equity');
+
+  const totalAssets = assets.reduce((s, r) => s + (r.debit - r.credit), 0);
+  const totalLiabilities = liabilities.reduce((s, r) => s + (r.credit - r.debit), 0);
+  const equityRecorded = equity.reduce((s, r) => s + (r.credit - r.debit), 0);
+
+  const lastClose = lastCloseDate();
+  const unclosedFrom = lastClose ? addDaysIso(lastClose, 1) : '0000-01-01';
+  const inc = incomeStatement(unclosedFrom, asOf);
+  const netIncomeToDate = inc.net_income;
+  const totalEquity = equityRecorded + netIncomeToDate;
+
+  return {
+    as_of: asOf,
+    assets,
+    total_assets: totalAssets,
+    liabilities,
+    total_liabilities: totalLiabilities,
+    equity,
+    profit_loss_current: netIncomeToDate,
+    total_equity: totalEquity,
+    total_liabilities_and_equity: totalLiabilities + totalEquity,
+    balanced: totalAssets === totalLiabilities + totalEquity,
+  };
+}
+
+export function fullTrialBalance(asOfDate?: string) {
+  const asOf = asOfDate || todayIso();
+  const rows = accounting.trialBalance(asOf);
+  const totalDebit = rows.reduce((s, r) => s + r.debit, 0);
+  const totalCredit = rows.reduce((s, r) => s + r.credit, 0);
+  return { as_of: asOf, rows, total_debit: totalDebit, total_credit: totalCredit };
+}
+
+function cashBalancesAsOf(cashAccountIds: Set<number>, asOfDate: string, before = false): number {
+  const jeMap = new Map(store.journal_entries.map((j) => [j.id, j]));
+  let bal = 0;
+  for (const jl of store.journal_lines) {
+    if (!cashAccountIds.has(jl.account_id)) continue;
+    const je = jeMap.get(jl.journal_entry_id);
+    if (!je) continue;
+    if (before ? je.entry_date < asOfDate : je.entry_date <= asOfDate) {
+      bal += jl.debit - jl.credit;
+    }
+  }
+  return bal;
+}
+
+export function cashFlowStatement(dateFrom?: string, dateTo?: string) {
+  const df = dateFrom || '0000-01-01';
+  const dt = dateTo || todayIso();
+  const cashCodeSet = new Set<string>(accounting.CASH_AND_BANK_CODES);
+  const cashAccounts = store.accounts.filter((a) => cashCodeSet.has(a.code));
+  if (cashAccounts.length === 0) {
+    return {
+      period: { from: df, to: dt },
+      inflows: [],
+      outflows: [],
+      total_inflows: 0,
+      total_outflows: 0,
+      net_change_in_cash: 0,
+      opening_cash: 0,
+      closing_cash: 0,
+    };
+  }
+
+  const cashIds = new Set(cashAccounts.map((a) => a.id));
+  const accMap = new Map(store.accounts.map((a) => [a.id, a]));
+  const jeMap = new Map(store.journal_entries.map((j) => [j.id, j]));
+
+  const cashEntryIds = new Set<number>();
+  for (const jl of store.journal_lines) {
+    if (cashIds.has(jl.account_id) && jl.debit !== jl.credit) {
+      const je = jeMap.get(jl.journal_entry_id);
+      if (je && je.entry_date >= df && je.entry_date <= dt) {
+        cashEntryIds.add(je.id);
+      }
+    }
+  }
+
+  const inflowsDict: Record<string, number> = {
+    Repayments: 0,
+    'Client Savings Deposits': 0,
+    'Bad debts recovery': 0,
+    'Admin fees': 0,
+    'Rollover fees': 0,
+    'Application fee': 0,
+    'Capital & Funding Drawdowns': 0,
+    'Other Inflows': 0,
+  };
+  const outflowsDict: Record<string, number> = {
+    Disbursements: 0,
+    'Client Savings Withdrawals': 0,
+    'Fixed Asset Acquisitions': 0,
+    'Debt & Facility Repayments': 0,
+    'Expenses and other outflows': 0,
+  };
+
+  for (const jl of store.journal_lines) {
+    if (!cashEntryIds.has(jl.journal_entry_id) || cashIds.has(jl.account_id)) continue;
+    const acc = accMap.get(jl.account_id);
+    if (!acc) continue;
+    const code = acc.code;
+    if (jl.credit > 0) {
+      if (code === '1100' || code === '4000' || code === '4200') inflowsDict['Repayments'] += jl.credit;
+      else if (code === '2060') inflowsDict['Client Savings Deposits'] += jl.credit;
+      else if (code === '4300') inflowsDict['Bad debts recovery'] += jl.credit;
+      else if (code === '4100') inflowsDict['Admin fees'] += jl.credit;
+      else if (code === '4500') inflowsDict['Rollover fees'] += jl.credit;
+      else if (code === '4400') inflowsDict['Application fee'] += jl.credit;
+      else if (code === '2200' || code === '3000') inflowsDict['Capital & Funding Drawdowns'] += jl.credit;
+      else inflowsDict['Other Inflows'] += jl.credit;
+    }
+    if (jl.debit > 0) {
+      if (code === '1100') outflowsDict['Disbursements'] += jl.debit;
+      else if (code === '2060') outflowsDict['Client Savings Withdrawals'] += jl.debit;
+      else if (code === '1500') outflowsDict['Fixed Asset Acquisitions'] += jl.debit;
+      else if (code === '2200') outflowsDict['Debt & Facility Repayments'] += jl.debit;
+      else outflowsDict['Expenses and other outflows'] += jl.debit;
+    }
+  }
+
+  const inflows = Object.entries(inflowsDict)
+    .filter(([, amt]) => amt !== 0)
+    .map(([description, amount]) => ({ description, amount }));
+  const outflows = Object.entries(outflowsDict)
+    .filter(([, amt]) => amt !== 0)
+    .map(([description, amount]) => ({ description, amount }));
+
+  const totalInflows = inflows.reduce((s, l) => s + l.amount, 0);
+  const totalOutflows = outflows.reduce((s, l) => s + l.amount, 0);
+  const netChange = totalInflows - totalOutflows;
+  const openingCash = cashBalancesAsOf(cashIds, df, true);
+  const closingCash = openingCash + netChange;
+
+  return {
+    period: { from: df, to: dt },
+    inflows,
+    outflows,
+    total_inflows: totalInflows,
+    total_outflows: totalOutflows,
+    net_change_in_cash: netChange,
+    opening_cash: openingCash,
+    closing_cash: closingCash,
+  };
+}

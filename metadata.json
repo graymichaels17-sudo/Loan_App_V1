@@ -1,0 +1,8 @@
+{
+  "name": "Microfinance Manager",
+  "description": "Microfinance and loan management web application with double-entry accounting, portfolio reporting, Zimbabwe statutory payroll, and yearly budgeting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
