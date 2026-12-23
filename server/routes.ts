@@ -66,6 +66,8 @@ import * as assets from './models/assets.js';
 import * as treasury from './models/treasury.js';
 import * as collateral from './models/collateral.js';
 import * as audit from './models/audit.js';
+import * as glEngine from './models/glEngine.js';
+import * as rbzRates from './models/rbzRates.js';
 import { seedDemoFinancialData } from './models/demoSeed.js';
 import * as whatsapp from './whatsapp.js';
 import * as credit from './models/credit.js';
@@ -74,6 +76,9 @@ import * as compliance from './models/compliance.js';
 export const apiRouter = Router();
 
 function handleError(res: any, err: unknown) {
+  if (err instanceof glEngine.GlValidationError) {
+    return res.status(err.status).json({ error: err.message, code: err.code, details: err.details });
+  }
   const msg = err instanceof Error ? err.message : String(err);
   const status = err instanceof AuthError ? err.status : 400;
   res.status(status).json({ error: msg });
@@ -2184,6 +2189,349 @@ apiRouter.get('/accounting/postings', requireAuth, requirePermission('Accounting
     manual: accounting.listManualEntries(dateFrom, dateTo),
     all_entries: accounting.listAllJournalEntries(dateFrom, dateTo),
   });
+});
+
+// ==================== Enterprise GL Engine API ====================
+
+apiRouter.get('/gl/settings', requireAuth, requirePermission('Accounting', 'view'), (req: AuthedRequest, res) => {
+  res.json({
+    ...glEngine.getGlSettings(),
+    can_override_control_account: glEngine.canOverrideControlAccount(req.user),
+    can_approve_journals: hasPermission(req.user, 'Accounting', 'approve'),
+  });
+});
+
+apiRouter.put('/gl/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.updateGlSettings(req.body || {}, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/gl/dimensions', requireAuth, requirePermission('Accounting', 'view'), (_req, res) => {
+  res.json(glEngine.listDimensionsWithValues());
+});
+
+apiRouter.post('/gl/dimensions', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    res.status(201).json(glEngine.createDimension(req.body || {}, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/dimensions/:id/values', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    res.status(201).json(glEngine.addDimensionValue(Number(req.params.id), req.body || {}, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.put('/gl/dimensions/values/:id', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.toggleDimensionValue(Number(req.params.id), Boolean(req.body?.active), req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/gl/periods', requireAuth, requirePermission('Accounting', 'view'), (_req, res) => {
+  res.json(glEngine.listPeriods());
+});
+
+apiRouter.post('/gl/periods', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    res.status(201).json(glEngine.createPeriod(req.body || {}, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/periods/:id/status', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const status = String(req.body?.status || '').toUpperCase() as 'OPEN' | 'SOFT_CLOSED' | 'CLOSED';
+    res.json(glEngine.updatePeriodStatus(Number(req.params.id), status, req.body?.notes, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/gl/posting-groups', requireAuth, requirePermission('Accounting', 'view'), (_req, res) => {
+  res.json(glEngine.listPostingGroups());
+});
+
+apiRouter.post('/gl/posting-groups', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    res.status(201).json(glEngine.savePostingGroup(req.body || {}, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.put('/gl/posting-groups/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.savePostingGroup({ ...(req.body || {}), id: Number(req.params.id) }, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/posting-groups/resolve', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  try {
+    res.json(glEngine.resolvePostingGroupAccount(String(req.body?.group_code || ''), String(req.body?.role_key || '')));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/gl/journals', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  res.json(
+    glEngine.listJournals({
+      status: req.query.status ? String(req.query.status) : undefined,
+      search: req.query.search ? String(req.query.search) : undefined,
+      branch: req.query.branch ? String(req.query.branch) : undefined,
+      cost_center: req.query.cost_center ? String(req.query.cost_center) : undefined,
+    })
+  );
+});
+
+apiRouter.get('/gl/journals/:id', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  try {
+    res.json(glEngine.getJournal(Number(req.params.id)));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/journals/preview', requireAuth, requirePermission('Accounting', 'view'), (req: AuthedRequest, res) => {
+  try {
+    const b = req.body || {};
+    res.json(glEngine.validateJournalDraft(b, req.user!, { excludeHeaderId: b.id ? Number(b.id) : undefined }));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/journals/draft', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    res.status(201).json(glEngine.saveJournalDraft(req.body || {}, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.put('/gl/journals/:id/draft', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.saveJournalDraft({ ...(req.body || {}), id: Number(req.params.id) }, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.delete('/gl/journals/:id/draft', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.deleteJournalDraft(Number(req.params.id), req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/journals/post', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.postJournalAtomic(req.body || {}, req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/journals/:id/submit', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.submitJournalForApproval(Number(req.params.id), req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/journals/:id/approve', requireAuth, requirePermission('Accounting', 'approve'), (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.approveAndPostJournal(Number(req.params.id), req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/journals/:id/reject', requireAuth, requirePermission('Accounting', 'approve'), (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.rejectJournal(Number(req.params.id), String(req.body?.reason || ''), req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/journals/:id/reverse', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const b = req.body || {};
+    res.json(
+      glEngine.reverseJournal(
+        Number(req.params.id),
+        {
+          reversal_date: b.reversal_date ? String(b.reversal_date) : undefined,
+          reason: String(b.reason || ''),
+          repost_draft: Boolean(b.repost_draft),
+        },
+        req.user!
+      )
+    );
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/journals/:id/attachments', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const b = req.body || {};
+    res.status(201).json(
+      glEngine.addAttachment(
+        Number(req.params.id),
+        {
+          filename: String(b.filename || ''),
+          mime_type: String(b.mime_type || ''),
+          content_base64: String(b.content_base64 || ''),
+          line_no: b.line_no !== undefined && b.line_no !== null ? Number(b.line_no) : null,
+        },
+        req.user!
+      )
+    );
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/gl/attachments/:attId/download', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  try {
+    const file = glEngine.getAttachmentBinary(Number(req.params.attId));
+    const safeName = file.filename.replace(/["\\\r\n]/g, '_');
+    res.setHeader('Content-Type', file.mime_type);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(file.buffer);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.delete('/gl/attachments/:attId', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    res.json(glEngine.deleteAttachment(Number(req.params.attId), req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/gl/dimensional-summary', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  res.json(
+    glEngine.dimensionalSummary({
+      dimension_key: req.query.dimension_key ? String(req.query.dimension_key) : undefined,
+      dimension_value: req.query.dimension_value ? String(req.query.dimension_value) : undefined,
+      branch: req.query.branch ? String(req.query.branch) : undefined,
+      cost_center: req.query.cost_center ? String(req.query.cost_center) : undefined,
+      department: req.query.department ? String(req.query.department) : undefined,
+      project: req.query.project ? String(req.query.project) : undefined,
+      product: req.query.product ? String(req.query.product) : undefined,
+      from_date: req.query.from_date ? String(req.query.from_date) : undefined,
+      to_date: req.query.to_date ? String(req.query.to_date) : undefined,
+    })
+  );
+});
+
+// ==================== RBZ Portal FX Sync & Month-End FCTR Close ====================
+
+apiRouter.get('/gl/fx/history', requireAuth, requirePermission('Accounting', 'view'), (_req, res) => {
+  res.json({
+    portal_url: rbzRates.RBZ_PORTAL_URL,
+    current_rates: { ...store.gl_settings.fx_rates },
+    functional_currency: store.gl_settings.functional_currency,
+    history: rbzRates.listFxRateHistory(),
+  });
+});
+
+apiRouter.get('/gl/fx/rates-for-date', requireAuth, requirePermission('Accounting', 'view'), async (req: AuthedRequest, res) => {
+  try {
+    const date = String(req.query?.date || '');
+    const result = await rbzRates.getRatesForDate(date, req.user);
+    res.json(result);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/fx/sync-rbz', requireAuth, requirePermission('Accounting', 'edit'), async (req: AuthedRequest, res) => {
+  try {
+    const apply = Boolean(req.body?.apply);
+    const result = await rbzRates.syncRatesFromRbzPortal(req.user!, apply);
+    res.json(result);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/fx/rates', requireAuth, requirePermission('Accounting', 'edit'), (req: AuthedRequest, res) => {
+  try {
+    const b = req.body || {};
+    const entries = Array.isArray(b.rates) ? b.rates : [];
+    const result = rbzRates.recordFxRates(
+      String(b.effective_date || ''),
+      entries,
+      'MANUAL',
+      req.user!,
+      rbzRates.RBZ_PORTAL_URL,
+      b.notes ? String(b.notes) : 'Manually verified from RBZ portal'
+    );
+    res.json(result);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.get('/gl/fctr/runs', requireAuth, requirePermission('Accounting', 'view'), (_req, res) => {
+  res.json(glEngine.listFctrRuns());
+});
+
+apiRouter.post('/gl/fctr/preview', requireAuth, requirePermission('Accounting', 'view'), (req, res) => {
+  try {
+    const b = req.body || {};
+    res.json(
+      glEngine.previewFctrClose(
+        String(b.as_of_date || ''),
+        b.closing_rates,
+        b.target_mode === 'PNL_FX' ? 'PNL_FX' : 'OCI_FCTR'
+      )
+    );
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+apiRouter.post('/gl/fctr/post', requireAuth, requirePermission('Accounting', 'approve'), (req: AuthedRequest, res) => {
+  try {
+    const b = req.body || {};
+    res.json(
+      glEngine.postFctrCloseJournal(
+        {
+          as_of_date: String(b.as_of_date || ''),
+          closing_rates: b.closing_rates,
+          target_mode: b.target_mode === 'PNL_FX' ? 'PNL_FX' : 'OCI_FCTR',
+          rate_source: b.rate_source ? String(b.rate_source) : 'MANUAL',
+          auto_reverse_date: b.auto_reverse_date ? String(b.auto_reverse_date) : null,
+        },
+        req.user!
+      )
+    );
+  } catch (err) {
+    handleError(res, err);
+  }
 });
 
 apiRouter.get('/accounting/expense-categories', requireAuth, (_req, res) => {
